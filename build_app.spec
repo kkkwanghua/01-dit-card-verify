@@ -1,0 +1,74 @@
+# -*- mode: python ; coding: utf-8 -*-
+# PyInstaller spec: 打包 DIT 卡校验为 macOS .app
+# 可执行名、CFBundleName、CFBundleDisplayName 及主窗口标题必须为纯 ASCII，
+# 否则 Tk 在创建 macOS 菜单栏时会崩溃 (NSMenuItem initWithTitle)。
+
+block_cipher = None
+
+a = Analysis(
+    ['gui.py'],
+    pathex=[],
+    binaries=[],
+    datas=[],
+    hiddenimports=['xxhash', 'hash_utils', 'log_parser', 'verify'],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=['runtime_hook_tk_macos.py'],
+    excludes=[],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name='DITCardVerify',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='DITCardVerify',
+)
+
+app = BUNDLE(
+    coll,
+    name='DITCardVerify.app',
+    icon=None,
+    bundle_identifier='com.dit.cardverify',
+    info_plist={
+        'CFBundleName': 'DITCardVerify',
+        'CFBundleDisplayName': 'DIT Card Verify',
+        'CFBundleVersion': '1.0.0',
+        'CFBundleShortVersionString': '1.0.0',
+        'NSHighResolutionCapable': True,
+        'NSRequiresAquaSystemAppearance': False,
+        # 进程启动前注入英文环境，避免 Tk 菜单栏 NSMenuItem 崩溃（系统中文时）
+        'LSEnvironment': {
+            'LANG': 'en_US.UTF-8',
+            'LC_ALL': 'en_US.UTF-8',
+            'LC_MESSAGES': 'en_US.UTF-8',
+        },
+    },
+)

@@ -1,0 +1,2 @@
+# DIT 卡校验工具 - 与 Hedge XXH64BE 兼容
+xxhash>=3.4.0
