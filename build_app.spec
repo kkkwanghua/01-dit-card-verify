@@ -55,7 +55,7 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='DITCardVerify.app',
-    icon=None,
+    icon='icon_brick.icns',
     bundle_identifier='com.dit.cardverify',
     info_plist={
         'CFBundleName': 'DITCardVerify',
