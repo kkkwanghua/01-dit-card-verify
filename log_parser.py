@@ -261,9 +261,6 @@ def find_matching_manifest(
                 continue
             if xx is not None and e.xxh64be is not None and xx != e.xxh64be:
                 mismatched.append(rel)
-        for rel in manifest:
-            if rel not in card_entries:
-                missing.append(rel)
         if not missing and not mismatched:
             return (log_path, [], [])
     # 用第一个日志做“最佳匹配”报告
@@ -280,7 +277,4 @@ def find_matching_manifest(
             mismatched.append(rel)
         elif xx is not None and e.xxh64be is not None and xx != e.xxh64be:
             mismatched.append(rel)
-    for rel in manifest:
-        if rel not in card_entries:
-            missing.append(rel)
     return (None, missing, mismatched)
