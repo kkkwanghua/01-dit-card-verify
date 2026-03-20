@@ -54,14 +54,14 @@ coll = COLLECT(
 
 app = BUNDLE(
     coll,
-    name='DITCardVerify_v1.1.app',
+    name='DITCardVerify_v1.2.app',
     icon='icon_rounded.icns',
     bundle_identifier='com.dit.cardverify',
     info_plist={
         'CFBundleName': 'DITCardVerify',
-        'CFBundleDisplayName': 'DIT Card Verify v1.1',
-        'CFBundleVersion': '1.1.0',
-        'CFBundleShortVersionString': '1.1.0',
+        'CFBundleDisplayName': 'DIT Card Verify v1.2',
+        'CFBundleVersion': '1.2.0',
+        'CFBundleShortVersionString': '1.2.0',
         'NSHighResolutionCapable': True,
         'NSRequiresAquaSystemAppearance': False,
         # 进程启动前注入英文环境，避免 Tk 菜单栏 NSMenuItem 崩溃（系统中文时）

@@ -42,20 +42,22 @@ def _find_xxhash64be_el(hash_el: ET.Element, ns: dict[str, str] | None) -> ET.El
 def _mhl_root_path_prefix(root: ET.Element) -> str:
     """
     从 MHL 根节点解析 <hedge><rootPath>，返回相对卷根的路径前缀（用于与卡上路径一致）。
-    - 若 rootPath 为 /Volumes/卷名/...（拷贝源是卡），返回卡内相对路径前缀。
-    - 若 rootPath 为其它（拷贝目标是本机目录，MHL 在目标侧生成），返回 ""，
-      清单键仅为文件名，与卡上「相对卷根」路径（常为单文件名）可匹配。
+    
+    关键逻辑：MHL 文件中的 <file> 路径是相对于 rootPath 的，而卡扫描的路径是相对于卡根目录的。
+    
+    场景分析：
+    1. rootPath 以 /Volumes/卷名/ 开头，且后面只有卷名（无子路径）：
+       例：/Volumes/TF11/ → 说明 MHL 是在卡上生成的，file 路径就是卡内相对路径，前缀为 ""
+    2. rootPath 以 /Volumes/卷名/ 开头，但后面有子路径：
+       例：/Volumes/R02/项目/Original/ → 说明 MHL 是在目标路径生成的（拷贝后的位置），
+       file 路径是相对于这个目标路径的，就是卡上的相对路径，前缀仍为 ""
+    3. rootPath 不以 /Volumes/ 开头：
+       例：/Users/admin/Desktop/... → 同样，file 路径是相对于目标路径的，前缀为 ""
+    
+    结论：MHL 文件中的 <file> 路径已经是相对于 rootPath 的相对路径，也就是卡上的相对路径。
+    无论 rootPath 是什么，我们都不需要添加前缀，直接使用 file 路径即可。
     """
-    hedge = root.find("hedge")
-    if hedge is None:
-        return ""
-    rp = hedge.find("rootPath")
-    if rp is None or rp.text is None:
-        return ""
-    raw = rp.text.strip().strip("/")
-    parts = raw.split("/")
-    if len(parts) >= 2 and parts[0].lower() == "volumes":
-        return rel_path_norm("/".join(parts[2:]))
+    # 始终返回空字符串，因为 MHL 中的 file 路径就是卡上的相对路径
     return ""
 
 
