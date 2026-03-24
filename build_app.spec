@@ -5,6 +5,13 @@
 
 block_cipher = None
 
+version_ns = {}
+with open("version.py", "r", encoding="utf-8") as f:
+    exec(f.read(), version_ns)
+
+version = version_ns["VERSION"]
+version_short = version_ns["short_version"]()
+
 a = Analysis(
     ['gui.py'],
     pathex=[],
@@ -54,14 +61,14 @@ coll = COLLECT(
 
 app = BUNDLE(
     coll,
-    name='DITCardVerify_v1.2.app',
+    name=f'DITCardVerify_v{version_short}.app',
     icon='icon_rounded.icns',
     bundle_identifier='com.dit.cardverify',
     info_plist={
         'CFBundleName': 'DITCardVerify',
-        'CFBundleDisplayName': 'DIT Card Verify v1.2',
-        'CFBundleVersion': '1.2.0',
-        'CFBundleShortVersionString': '1.2.0',
+        'CFBundleDisplayName': f'DIT Card Verify v{version_short}',
+        'CFBundleVersion': version,
+        'CFBundleShortVersionString': version,
         'NSHighResolutionCapable': True,
         'NSRequiresAquaSystemAppearance': False,
         # 进程启动前注入英文环境，避免 Tk 菜单栏 NSMenuItem 崩溃（系统中文时）
