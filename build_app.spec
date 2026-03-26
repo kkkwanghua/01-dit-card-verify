@@ -10,7 +10,6 @@ with open("version.py", "r", encoding="utf-8") as f:
     exec(f.read(), version_ns)
 
 version = version_ns["VERSION"]
-version_short = version_ns["short_version"]()
 
 a = Analysis(
     ['gui.py'],
@@ -61,12 +60,12 @@ coll = COLLECT(
 
 app = BUNDLE(
     coll,
-    name=f'DITCardVerify_v{version_short}.app',
+    name=f'DITCardVerify_v{version}.app',
     icon='icon_rounded.icns',
     bundle_identifier='com.dit.cardverify',
     info_plist={
         'CFBundleName': 'DITCardVerify',
-        'CFBundleDisplayName': f'DIT Card Verify v{version_short}',
+        'CFBundleDisplayName': f'DIT Card Verify v{version}',
         'CFBundleVersion': version,
         'CFBundleShortVersionString': version,
         'NSHighResolutionCapable': True,

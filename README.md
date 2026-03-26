@@ -1,6 +1,6 @@
 # DIT 卡校验工具
 
-当前版本：`1.2.0`
+当前版本：`1.2.1`
 
 面向综艺 DIT 工作流：**检测到新卡插入** 时，在**你指定的目标路径**下找**与卡同名的文件夹**，用该文件夹内的 **MHL** 与卡内素材做 **XXH64BE** 比对，结果通过 **macOS 通知** 提醒。
 
@@ -80,7 +80,7 @@ python3 -m pip install pyinstaller
 python3 -m PyInstaller --noconfirm build_app.spec
 ```
 
-生成的应用名会按 `version.py` 自动带上版本号，例如 **`dist/DIT拷卡校验工具_v1.2.app`**。可拖到「应用程序」或任意位置双击运行，无需单独安装 Python 或 xxhash。  
+生成的应用名会按 `version.py` 自动带上完整版本号，例如 **`dist/DIT拷卡校验工具_v1.2.1.app`**。可拖到「应用程序」或任意位置双击运行，无需单独安装 Python 或 xxhash。  
 **说明**：应用内部名使用英文 `DITCardVerify`，避免 macOS 下 Tk 因中文菜单项导致的崩溃。
 
 ## 版本管理
