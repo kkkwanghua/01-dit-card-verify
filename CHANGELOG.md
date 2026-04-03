@@ -1,29 +1,40 @@
-# Changelog
+# 更新日志
 
-All notable changes to this project will be documented in this file.
+本项目的重要变更都会记录在此文件中。
 
-The format is based on Keep a Changelog.
-This project follows Semantic Versioning.
+记录格式参考 Keep a Changelog。
+本项目遵循语义化版本规范。
+
+## [1.2.2] - 2026-04-03
+
+### 新增
+- 新增无 `MHL` 时按 `目标路径/卡名` 对应文件现算哈希的兜底校验能力。
+- 新增自动监控模式下校验通过后可选自动退卡功能。
+
+### 变更
+- 统一过滤 macOS 隐藏文件和隐藏目录，目录扫描与清单解析规则保持一致。
+- 校验报告和 GUI 详情现在会明确标注当前结果来自 `MHL` 还是目标目录现算哈希。
+- 重构 GUI 顶部工具栏：默认模式改为自动监控，设置项集中到独立弹窗，自动退卡默认开启，无 `MHL` 时的目标目录兜底校验改为由开关控制。
 
 ## [1.2.1] - 2026-03-26
 
-### Changed
-- Updated the rounded application icon background to the deeper blue used by `PRRelink`.
-- Simplified the macOS packaging script by removing the automatic launch self-check step.
-- macOS `.app` filenames now include the full patch version number.
+### 变更
+- 将圆角应用图标背景更新为与 `PRRelink` 一致的更深蓝色。
+- 简化 macOS 打包脚本，移除自动启动自检步骤。
+- macOS `.app` 文件名现在会包含完整的补丁版本号。
 
 ## [1.2.0] - 2026-03-25
 
-### Fixed
-- Fixed path matching issues in Xsan environments.
+### 修复
+- 修复 Xsan 环境下的路径匹配问题。
 
 ## [1.1.0] - 2026-03-25
 
-### Changed
-- Improved verification logic.
-- Updated the application icon and app naming.
+### 变更
+- 优化校验逻辑。
+- 更新应用图标和应用名称。
 
 ## [1.0.0] - 2026-03-25
 
-### Added
-- Initial release of the DIT card verification tool.
+### 新增
+- 发布 DIT 卡校验工具初始版本。

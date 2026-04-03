@@ -26,6 +26,19 @@ def rel_path_norm(p: str) -> str:
     return p.replace("\\", "/").lstrip("/")
 
 
+def should_skip_hidden_name(name: str) -> bool:
+    """统一过滤 macOS 隐藏文件、AppleDouble 及隐藏目录。"""
+    return name.startswith(".")
+
+
+def should_skip_relpath(rel: str) -> bool:
+    """相对路径任一段为隐藏名时跳过。"""
+    norm = rel_path_norm(rel)
+    if not norm:
+        return False
+    return any(should_skip_hidden_name(part) for part in norm.split("/"))
+
+
 def _find_xxhash64be_el(hash_el: ET.Element, ns: dict[str, str] | None) -> ET.Element | None:
     """优先返回 xxhash64be 子节点（与 Hedge 一致），无则返回 xxhash64。"""
     cand_be: ET.Element | None = None
@@ -84,6 +97,8 @@ def _parse_mhl_file(path: str) -> Iterator[FileEntry]:
             continue
         rel = (prefix + "/" + file_text) if prefix else file_text
         rel = rel_path_norm(rel)
+        if should_skip_relpath(rel):
+            continue
         try:
             size = int(size_el.text) if size_el is not None and size_el.text else 0
         except (TypeError, ValueError):
@@ -106,6 +121,8 @@ def _parse_mhl_file(path: str) -> Iterator[FileEntry]:
             continue
         rel = (prefix + "/" + file_text) if prefix else file_text
         rel = rel_path_norm(rel)
+        if should_skip_relpath(rel):
+            continue
         try:
             size = int(size_el.text) if size_el is not None and size_el.text else 0
         except (TypeError, ValueError):
@@ -196,6 +213,8 @@ def _parse_hedge_txt(path: str) -> dict[str, FileEntry]:
                 if path_val is not None and size_val is not None:
                     rel = (prefix + "/" + path_val) if prefix else path_val
                     rel = rel_path_norm(rel)
+                    if should_skip_relpath(rel):
+                        continue
                     out[rel] = FileEntry(rel_path=rel, size=size_val, xxh64be=hash_val)
             continue
         i += 1
@@ -222,9 +241,10 @@ def load_log_directory(
         return results
     use_mhl = any(e in (".mhl", ".xml") for e in extensions)
     use_txt = ".txt" in extensions
-    for root, _dirs, files in os.walk(log_dir):
+    for root, dirs, files in os.walk(log_dir):
+        dirs[:] = [d for d in dirs if not should_skip_hidden_name(d)]
         for name in files:
-            if name.startswith("."):
+            if should_skip_hidden_name(name):
                 continue
             ext = os.path.splitext(name)[1].lower()
             if ext not in extensions:

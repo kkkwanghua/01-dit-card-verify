@@ -29,6 +29,14 @@ def _fmt_size(b: int) -> str:
     return f"{b / 1024 ** 3:.2f} GB"
 
 
+def _post_action_text(post_action: tuple[bool, str] | None) -> str:
+    if post_action is None:
+        return "未启用"
+    ok, detail = post_action
+    prefix = "成功" if ok else "失败"
+    return f"{prefix} - {detail}" if detail else prefix
+
+
 class CardTask:
     """单张卡的校验任务：拥有独立工作线程和 UI 行。"""
 
@@ -38,6 +46,8 @@ class CardTask:
         self,
         card_path: str,
         target_path: str,
+        auto_unmount_on_success: bool,
+        allow_target_fallback: bool,
         parent_frame: ttk.Frame,
         root: tk.Tk,
     ):
@@ -46,6 +56,8 @@ class CardTask:
         self.card_path = os.path.abspath(card_path)
         self.card_name = os.path.basename(self.card_path.rstrip(os.sep))
         self.target_path = target_path
+        self.auto_unmount_on_success = auto_unmount_on_success
+        self.allow_target_fallback = allow_target_fallback
         self.root = root
 
         self.stop_flag = False
@@ -56,9 +68,10 @@ class CardTask:
         self.cancelled = False
         self.result_ok: bool | None = None
         self.result_detail = ""
-        self.result_data: tuple[dict, dict, list[str], list[str]] | None = None
+        self.result_data: tuple[dict, object | None, list[str], list[str]] | None = None
         self.error_msg = ""
         self.report_path: str | None = None
+        self.post_action: tuple[bool, str] | None = None
         self._ui_finalized = False
 
         self._build_ui(parent_frame)
@@ -123,7 +136,10 @@ class CardTask:
         elif self.result_ok is True:
             self.pbar["value"] = 100
             report_info = f" (报告: {os.path.basename(self.report_path)})" if self.report_path else ""
-            self.status_var.set(f"校验通过 ✓{report_info}")
+            action_info = ""
+            if self.post_action is not None:
+                action_info = "，已自动卸载" if self.post_action[0] else "，自动卸载失败"
+            self.status_var.set(f"校验通过 ✓{report_info}{action_info}")
             self.status_lbl.configure(foreground="green")
             self.detail_btn.configure(state=tk.NORMAL)
         elif self.result_ok is False:
@@ -136,7 +152,7 @@ class CardTask:
     def _show_detail(self) -> None:
         if not self.result_data:
             return
-        card_entries, manifest_used, missing, mismatched = self.result_data
+        card_entries, compare_context, missing, mismatched = self.result_data
         win = tk.Toplevel(self.root)
         win.title(f"Detail - {self.card_name}")
         win.geometry("750x500")
@@ -146,31 +162,34 @@ class CardTask:
         lines: list[str] = []
         if self.result_ok:
             lines.append("结果: 校验通过 ✓")
-            lines.append(f"匹配日志: {os.path.basename(self.result_detail)}")
         else:
             lines.append("结果: 未通过 ✗")
-            lines.append(f"说明: {self.result_detail}")
-            if missing:
-                lines.append(f"\n缺失/不一致 ({len(missing)}): " + ", ".join(missing[:20]))
-            if mismatched:
-                lines.append(
-                    f"哈希/大小不一致 ({len(mismatched)}): " + ", ".join(mismatched[:20])
-                )
+        lines.append(f"说明: {self.result_detail}")
+        if compare_context is not None:
+            lines.append(f"比对方式: {getattr(compare_context, 'label', '-')}")
+            lines.append(f"比对来源: {getattr(compare_context, 'source_path', '-')}")
         if self.report_path:
             lines.append(f"\n报告文件: {self.report_path}")
-        if card_entries and manifest_used is not None:
-            lines.append("\n——— 卡 vs MHL 哈希 (XXH64BE) ———")
+        lines.append(f"自动卸载: {_post_action_text(self.post_action)}")
+        if missing:
+            lines.append(f"\n缺失/不一致 ({len(missing)}): " + ", ".join(missing[:20]))
+        if mismatched:
+            lines.append(
+                f"哈希/大小不一致 ({len(mismatched)}): " + ", ".join(mismatched[:20])
+            )
+        if card_entries and compare_context is not None:
+            label = getattr(compare_context, "label", "对照")
+            compare_entries = getattr(compare_context, "entries", {})
+            lines.append(f"\n——— 卡 vs {label} 哈希 (XXH64BE) ———")
             for rel in sorted(card_entries.keys()):
                 csize, chash = card_entries[rel]
                 ch = chash or "-"
-                e = manifest_used.get(rel)
-                if e is None:
-                    e = manifest_used.get(os.path.basename(rel))
+                e = compare_entries.get(rel) if isinstance(compare_entries, dict) else None
                 exp = (e.xxh64be or "-") if e else "-"
                 ok = e and e.size == csize and e.xxh64be and chash and e.xxh64be == chash
                 mark = "✓" if ok else "✗"
                 lines.append(f"{mark}  {rel}")
-                lines.append(f"    卡: {ch}   MHL: {exp}")
+                lines.append(f"    卡: {ch}   {label}: {exp}")
         txt.insert("1.0", "\n".join(lines))
         txt.configure(state=tk.DISABLED)
 
@@ -182,7 +201,7 @@ class CardTask:
     # ── Worker ────────────────────────────────────────────────
 
     def _start_worker(self) -> None:
-        from verify import run_verify_with_target_root
+        from verify import run_verify_with_target_root, unmount_volume
 
         def worker() -> None:
             def progress_cb(path: str, bytes_done: int, bytes_total: int) -> None:
@@ -191,7 +210,7 @@ class CardTask:
                 self.current_file = os.path.basename(path)
 
             try:
-                ok, detail, missing, mismatched, card_entries, manifest_used, report_path = (
+                ok, detail, missing, mismatched, card_entries, compare_context, report_path = (
                     run_verify_with_target_root(
                         self.card_path,
                         self.target_path,
@@ -199,15 +218,19 @@ class CardTask:
                         progress=progress_cb,
                         send_notification=False,
                         stop_check=lambda: self.stop_flag,
+                        allow_target_fallback=self.allow_target_fallback,
                     )
                 )
                 if self.stop_flag:
                     self.cancelled = True
                     self.result_detail = "已取消"
                 else:
+                    if ok and self.auto_unmount_on_success:
+                        action_result = unmount_volume(self.card_path)
+                        self.post_action = (action_result.success, action_result.detail)
                     self.result_ok = ok
                     self.result_detail = detail
-                    self.result_data = (card_entries, manifest_used, missing, mismatched)
+                    self.result_data = (card_entries, compare_context, missing, mismatched)
                     self.report_path = report_path
             except Exception as e:
                 self.error_msg = str(e)
@@ -232,7 +255,9 @@ def run_gui() -> None:
     root.geometry("720x620")
 
     target_var = tk.StringVar(value="")
-    mode_var = tk.StringVar(value="manual")
+    mode_var = tk.StringVar(value="auto")
+    auto_unmount_var = tk.BooleanVar(value=True)
+    allow_target_fallback_var = tk.BooleanVar(value=False)
     watch_stop_flag = [False]
     watching = [False]
     tasks: list[CardTask] = []
@@ -267,9 +292,11 @@ def run_gui() -> None:
         command=lambda: on_mode_change(),
     ).pack(side=tk.LEFT, padx=(0, 8))
     watch_btn = ttk.Button(bf, text="开始监控")
-    watch_btn.pack(side=tk.LEFT, padx=(0, 30))
+    watch_btn.pack(side=tk.LEFT, padx=(0, 8))
     clear_btn = ttk.Button(bf, text="清除已完成")
-    clear_btn.pack(side=tk.RIGHT)
+    clear_btn.pack(side=tk.LEFT, padx=(24, 8))
+    settings_btn = ttk.Button(bf, text="设置")
+    settings_btn.pack(side=tk.RIGHT)
 
     ttk.Separator(root, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=2)
 
@@ -315,7 +342,43 @@ def run_gui() -> None:
 
     # ═══ 业务逻辑 ═══
 
-    def add_card(card_path: str | None = None) -> None:
+    def open_settings() -> None:
+        win = tk.Toplevel(root)
+        win.title("设置")
+        win.resizable(False, False)
+        win.transient(root)
+        win.grab_set()
+
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(body, text="自动模式设置", font=("", 12, "bold")).pack(anchor=tk.W, pady=(0, 8))
+        ttk.Checkbutton(
+            body,
+            text="校验通过后自动退卡",
+            variable=auto_unmount_var,
+        ).pack(anchor=tk.W, pady=(0, 8))
+        ttk.Checkbutton(
+            body,
+            text="无 MHL 文件时检查目标目录对应文件",
+            variable=allow_target_fallback_var,
+        ).pack(anchor=tk.W)
+
+        hint = (
+            "关闭“无 MHL 文件时检查目标目录对应文件”后，\n"
+            "如果目标路径/卡名下没有任何 MHL 或清单，任务会直接判定未通过。"
+        )
+        ttk.Label(body, text=hint, foreground="gray", justify=tk.LEFT).pack(anchor=tk.W, pady=(10, 12))
+
+        btn_row = ttk.Frame(body)
+        btn_row.pack(fill=tk.X)
+        ttk.Button(btn_row, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+
+    def add_card(
+        card_path: str | None = None,
+        auto_unmount_on_success: bool = False,
+        allow_target_fallback: bool = True,
+    ) -> None:
         target = target_var.get().strip()
         if not target or not os.path.isdir(target):
             messagebox.showwarning("提示", "请先选择有效的目标路径")
@@ -330,7 +393,14 @@ def run_gui() -> None:
                 messagebox.showinfo("提示", f"{t.card_name} 正在校验中")
                 return
         _hide_placeholder()
-        task = CardTask(abs_path, target, card_frame, root)
+        task = CardTask(
+            abs_path,
+            target,
+            auto_unmount_on_success,
+            allow_target_fallback,
+            card_frame,
+            root,
+        )
         tasks.append(task)
 
     def clear_done() -> None:
@@ -371,7 +441,14 @@ def run_gui() -> None:
                 time.sleep(2.0)
                 current = set(list_volumes())
                 for v in current - seen:
-                    root.after(0, lambda vol=v: add_card(vol))
+                    root.after(
+                        0,
+                        lambda vol=v: add_card(
+                            vol,
+                            auto_unmount_on_success=bool(auto_unmount_var.get()),
+                            allow_target_fallback=bool(allow_target_fallback_var.get()),
+                        ),
+                    )
                 seen = current
             root.after(0, _watch_ended)
 
@@ -392,6 +469,7 @@ def run_gui() -> None:
     add_btn.configure(command=lambda: add_card())
     watch_btn.configure(command=do_watch)
     clear_btn.configure(command=clear_done)
+    settings_btn.configure(command=open_settings)
     on_mode_change()
     tick()
 
