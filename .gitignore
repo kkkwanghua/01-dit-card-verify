@@ -17,6 +17,8 @@ sdist/
 var/
 wheels/
 *.egg-info/
+*.dist-info/
+*.app/
 .installed.cfg
 *.egg
 MANIFEST

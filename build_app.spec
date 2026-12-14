@@ -16,7 +16,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=['xxhash', 'hash_utils', 'log_parser', 'verify'],
+    hiddenimports=['xxhash', 'hash_utils', 'log_parser', 'verify', 'config_store', 'drop_target', 'version'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['runtime_hook_tk_macos.py'],
@@ -69,7 +69,9 @@ app = BUNDLE(
         'CFBundleVersion': version,
         'CFBundleShortVersionString': version,
         'NSHighResolutionCapable': True,
-        'NSRequiresAquaSystemAppearance': False,
+        'LSUIElement': False,
+        'NSRemovableVolumesUsageDescription': '需要访问外置存储卡与磁盘以校验素材哈希',
+        'NSNetworkVolumesUsageDescription': '需要访问网络存储以读取 MHL 清单或校验目标素材',
         # 进程启动前注入英文环境，避免 Tk 菜单栏 NSMenuItem 崩溃（系统中文时）
         'LSEnvironment': {
             'LANG': 'en_US.UTF-8',

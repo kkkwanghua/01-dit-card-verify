@@ -4,7 +4,7 @@
 Single source of truth for release versioning.
 """
 
-VERSION = "1.2.2"
+VERSION = "1.3.1"
 
 
 def short_version() -> str:

@@ -9,12 +9,13 @@ import os
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, field
+from typing import Callable, Iterable
 
 from hash_utils import normalize_relpath, xxh64be_file
 from log_parser import (
     FileEntry,
+    evaluate_manifests,
     find_matching_manifest,
     load_log_directory,
     should_skip_hidden_name,
@@ -33,6 +34,7 @@ class CompareContext:
     label: str
     source_path: str
     entries: dict[str, FileEntry]
+    mismatch_reasons: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -119,36 +121,114 @@ def _entries_to_compare_context(
     return CompareContext(mode=mode, label=label, source_path=source_path, entries=compare_entries)
 
 
-def _compare_card_to_entries(
+def _compare_card_to_entries_detailed(
     card_entries: dict[str, tuple[int, str | None]],
     compare_entries: dict[str, FileEntry],
-    require_hash: bool = False,
-) -> tuple[list[str], list[str]]:
+    require_hash: bool = True,
+    target_label: str = "目标目录",
+) -> tuple[list[str], list[str], dict[str, str]]:
     missing: list[str] = []
     mismatched: list[str] = []
+    reasons: dict[str, str] = {}
     for rel, (size, xx) in card_entries.items():
         e = compare_entries.get(rel)
         if e is None:
             missing.append(rel)
             continue
+        if require_hash and xx is None:
+            mismatched.append(rel)
+            reasons[rel] = "读卡失败"
+            continue
         if e.size != size:
             mismatched.append(rel)
+            reasons[rel] = f"大小不一致 (卡: {size}, {target_label}: {e.size})"
             continue
-        if require_hash and (xx is None or e.xxh64be is None):
+        if require_hash and e.xxh64be is None:
             mismatched.append(rel)
+            reasons[rel] = f"{target_label}缺少 XXH64BE" if target_label == "MHL" else f"{target_label}读取失败"
             continue
         if xx is not None and e.xxh64be is not None and xx != e.xxh64be:
             mismatched.append(rel)
+            reasons[rel] = "哈希不一致"
+    return missing, mismatched, reasons
+
+
+def _compare_card_to_entries(
+    card_entries: dict[str, tuple[int, str | None]],
+    compare_entries: dict[str, FileEntry],
+    require_hash: bool = True,
+) -> tuple[list[str], list[str]]:
+    missing, mismatched, _ = _compare_card_to_entries_detailed(
+        card_entries,
+        compare_entries,
+        require_hash=require_hash,
+    )
     return missing, mismatched
 
 
-def _build_failure_message(missing: list[str], mismatched: list[str], default: str) -> str:
+def _build_failure_message(
+    missing: list[str],
+    mismatched: list[str],
+    default: str,
+    mismatch_reasons: dict[str, str] | None = None,
+) -> str:
     detail: list[str] = []
     if missing:
-        detail.append(f"缺失/不一致: {len(missing)} 个文件")
+        detail.append(f"缺失文件: {len(missing)} 个")
     if mismatched:
-        detail.append(f"哈希或大小不一致: {len(mismatched)} 个文件")
+        reasons = mismatch_reasons or {}
+        read_fail = sum(1 for r in mismatched if reasons.get(r) == "读卡失败")
+        no_xxh = sum(1 for r in mismatched if "缺少 XXH64BE" in reasons.get(r, ""))
+        target_fail = sum(1 for r in mismatched if reasons.get(r, "").endswith("读取失败"))
+        other = len(mismatched) - read_fail - no_xxh - target_fail
+        if read_fail:
+            detail.append(f"读卡失败: {read_fail} 个")
+        if no_xxh:
+            detail.append(f"MHL 缺少 XXH64BE: {no_xxh} 个")
+        if target_fail:
+            detail.append(f"目标目录读取失败: {target_fail} 个")
+        if other:
+            detail.append(f"哈希或大小不一致: {other} 个")
     return "；".join(detail) if detail else default
+
+
+def send_macos_notification(title: str, message: str, subtitle: str = "") -> bool:
+    """在 macOS 下通过 osascript 发送系统通知。失败时静默返回 False。"""
+    if sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)",
+                "-e",
+                "end run",
+                "--",
+                message,
+                title,
+                subtitle,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _maybe_notify(send_notification: bool, volume_name: str, ok: bool, detail: str) -> None:
+    if not send_notification:
+        return
+    subtitle = f"{volume_name} — {'校验通过 ✓' if ok else '校验未通过 ✗'}"
+    send_macos_notification("DIT 卡校验", detail, subtitle=subtitle)
+
+
+DEFAULT_REPORT_FALLBACK_ROOT = os.path.expanduser("~/Library/Logs/DITCardVerify/reports")
 
 
 def save_verification_report(
@@ -159,24 +239,29 @@ def save_verification_report(
     mismatched: list[str],
     card_entries: dict[str, tuple[int, str | None]],
     compare_context: CompareContext | None,
-) -> str:
-    """将校验结果保存为 txt 报告，存放在桌面/日期 目录。返回报告文件路径。"""
+    primary_root: str | None = None,
+    fallback_root: str | None = None,
+) -> str | None:
+    """
+    将校验结果保存为 txt 报告，优先存放在桌面/日期 目录；
+    若桌面写入失败（如 macOS 权限限制），自动回退到 ~/Library/Logs/DITCardVerify/reports/日期，
+    绝不因报告写入失败推翻已完成（尤其是已通过）的校验结果。
+    """
     from datetime import datetime
 
-    desktop = os.path.expanduser("~/Desktop")
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    report_dir = os.path.join(desktop, date_str)
-    os.makedirs(report_dir, exist_ok=True)
+    now = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    timestamp = now.strftime("%H%M%S")
+    safe_card_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in card_name) or "card"
+    filename = f"{safe_card_name}_{timestamp}.txt"
 
-    timestamp = datetime.now().strftime("%H%M%S")
-    safe_card_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in card_name)
-    report_file = os.path.join(report_dir, f"{safe_card_name}_{timestamp}.txt")
+    reasons = compare_context.mismatch_reasons if compare_context is not None else {}
 
     lines: list[str] = []
     lines.append("=" * 60)
-    lines.append(f"DIT 卡校验报告")
+    lines.append("DIT 卡校验报告")
     lines.append("=" * 60)
-    lines.append(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"时间: {now.strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"卡名: {card_name}")
     lines.append(f"结果: {'通过 ✓' if result_ok else '未通过 ✗'}")
     lines.append(f"说明: {detail}")
@@ -186,7 +271,7 @@ def save_verification_report(
     lines.append("")
 
     if missing:
-        lines.append(f"缺失/不一致文件 ({len(missing)} 个):")
+        lines.append(f"缺失文件 ({len(missing)} 个):")
         for m in missing[:50]:
             lines.append(f"  - {m}")
         if len(missing) > 50:
@@ -194,9 +279,11 @@ def save_verification_report(
         lines.append("")
 
     if mismatched:
-        lines.append(f"哈希/大小不一致 ({len(mismatched)} 个):")
+        lines.append(f"未通过文件 ({len(mismatched)} 个):")
         for m in mismatched[:50]:
-            lines.append(f"  - {m}")
+            reason = reasons.get(m)
+            suffix = f"  [{reason}]" if reason else ""
+            lines.append(f"  - {m}{suffix}")
         if len(mismatched) > 50:
             lines.append(f"  ... 共 {len(mismatched)} 个")
         lines.append("")
@@ -207,21 +294,42 @@ def save_verification_report(
         lines.append("-" * 60)
         for rel in sorted(card_entries.keys()):
             csize, chash = card_entries[rel]
-            ch = chash or "-"
+            ch = chash or "(读卡失败)"
             e = compare_context.entries.get(rel)
-            exp = (e.xxh64be or "-") if e else "-"
-            ok = e and e.size == csize and e.xxh64be and chash and e.xxh64be == chash
+            if e is None:
+                exp = "(缺失)"
+            elif e.xxh64be:
+                exp = e.xxh64be
+            elif e.xxh64le:
+                exp = f"(仅小端 xxhash64: {e.xxh64le})"
+            else:
+                exp = "(缺少 XXH64BE)"
+            ok = bool(e and e.size == csize and e.xxh64be and chash and e.xxh64be == chash)
             mark = "✓" if ok else "✗"
-            lines.append(f"{mark} {rel}")
+            reason = reasons.get(rel)
+            reason_tag = f"  [{reason}]" if (not ok and reason) else ""
+            lines.append(f"{mark} {rel}{reason_tag}")
             lines.append(f"    卡: {ch}   {compare_context.label}: {exp}")
 
     lines.append("")
     lines.append("=" * 60)
+    content = "\n".join(lines)
 
-    with open(report_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-
-    return report_file
+    candidate_roots = [
+        primary_root if primary_root is not None else os.path.expanduser("~/Desktop"),
+        fallback_root if fallback_root is not None else DEFAULT_REPORT_FALLBACK_ROOT,
+    ]
+    for root_dir in candidate_roots:
+        try:
+            report_dir = os.path.join(root_dir, date_str)
+            os.makedirs(report_dir, exist_ok=True)
+            report_file = os.path.join(report_dir, filename)
+            with open(report_file, "w", encoding="utf-8") as f:
+                f.write(content)
+            return report_file
+        except OSError:
+            continue
+    return None
 
 
 def run_verify(
@@ -233,13 +341,16 @@ def run_verify(
     stop_check: Callable[[], bool] | None = None,
     fallback_target_dir: str | None = None,
     allow_target_fallback: bool = True,
+    stage_callback: Callable[[str], None] | None = None,
 ) -> tuple[bool, str, list[str], list[str], dict[str, tuple[int, str | None]], CompareContext | None, str | None]:
     """
     执行一次校验：扫描 volume_path，与 log_dir 内日志比对。
     返回 (是否通过, 匹配到的日志路径或说明, missing, mismatched, card_entries, compare_context, report_path)。
     compare_context: 当前实际使用的比对来源（MHL 或目标目录扫描）。
-    report_path: 生成的报告文件路径。
+    report_path: 生成的报告文件路径（若桌面与回退目录均不可写则为 None）。
     """
+    if stage_callback:
+        stage_callback("扫描卡内文件")
     extensions = DEFAULT_MEDIA_EXTENSIONS if media_only else None
     card_entries = scan_volume(
         volume_path, extensions=extensions, progress=progress, stop_check=stop_check
@@ -251,35 +362,57 @@ def run_verify(
     if not card_entries:
         msg = "卡上未发现可校验的素材文件"
         report_path = save_verification_report(volume_name, False, msg, [], [], card_entries, None)
+        _maybe_notify(send_notification, volume_name, False, msg)
         return (False, msg, [], [], card_entries, None, report_path)
 
+    if stage_callback:
+        stage_callback("比对 MHL 清单")
     log_manifests = load_log_directory(log_dir)
     if log_manifests:
-        matched_log, missing, mismatched = find_matching_manifest(card_entries, log_manifests)
-        if matched_log is not None:
-            manifest_used = next((m for p, m in log_manifests if p == matched_log), log_manifests[0][1])
+        match_res = evaluate_manifests(card_entries, log_manifests)
+        if match_res.matched_log is not None and match_res.best_manifest is not None:
             compare_context = CompareContext(
                 mode="manifest",
                 label="MHL",
-                source_path=matched_log,
-                entries=manifest_used,
+                source_path=match_res.matched_log,
+                entries=match_res.best_manifest,
+                mismatch_reasons={},
             )
-            msg = f"校验通过，匹配日志: {os.path.basename(matched_log)}"
+            msg = f"校验通过，匹配日志: {os.path.basename(match_res.matched_log)}"
             report_path = save_verification_report(volume_name, True, msg, [], [], card_entries, compare_context)
+            _maybe_notify(send_notification, volume_name, True, msg)
             return (True, msg, [], [], card_entries, compare_context, report_path)
 
-        manifest_used = log_manifests[0][1]
+        best_log = match_res.best_log or log_manifests[0][0]
+        best_manifest = match_res.best_manifest if match_res.best_manifest is not None else log_manifests[0][1]
         compare_context = CompareContext(
             mode="manifest",
             label="MHL",
-            source_path=log_manifests[0][0],
-            entries=manifest_used,
+            source_path=best_log,
+            entries=best_manifest,
+            mismatch_reasons=match_res.mismatch_reasons,
         )
-        msg = _build_failure_message(missing, mismatched, "未找到匹配的拷贝日志")
-        report_path = save_verification_report(volume_name, False, msg, missing, mismatched, card_entries, compare_context)
-        return (False, msg, missing, mismatched, card_entries, compare_context, report_path)
+        msg = _build_failure_message(
+            match_res.missing,
+            match_res.mismatched,
+            "未找到匹配的拷贝日志",
+            mismatch_reasons=match_res.mismatch_reasons,
+        )
+        report_path = save_verification_report(
+            volume_name,
+            False,
+            msg,
+            match_res.missing,
+            match_res.mismatched,
+            card_entries,
+            compare_context,
+        )
+        _maybe_notify(send_notification, volume_name, False, msg)
+        return (False, msg, match_res.missing, match_res.mismatched, card_entries, compare_context, report_path)
 
     if fallback_target_dir and allow_target_fallback:
+        if stage_callback:
+            stage_callback("校验目标目录")
         target_entries = scan_directory(
             fallback_target_dir,
             extensions=extensions,
@@ -291,6 +424,7 @@ def run_verify(
         if not target_entries:
             msg = "未找到任何 MHL/清单文件，且目标目录中没有可校验的对应文件"
             report_path = save_verification_report(volume_name, False, msg, [], [], card_entries, None)
+            _maybe_notify(send_notification, volume_name, False, msg)
             return (False, msg, [], [], card_entries, None, report_path)
 
         compare_context = _entries_to_compare_context(
@@ -299,26 +433,32 @@ def run_verify(
             source_path=os.path.abspath(os.path.normpath(fallback_target_dir)),
             entries=target_entries,
         )
-        missing, mismatched = _compare_card_to_entries(
+        missing, mismatched, reasons = _compare_card_to_entries_detailed(
             card_entries,
             compare_context.entries,
             require_hash=True,
+            target_label="目标目录",
         )
+        compare_context.mismatch_reasons = reasons
         if not missing and not mismatched:
             msg = "未找到 MHL，已改为对目标目录现算哈希比对并通过"
             report_path = save_verification_report(volume_name, True, msg, [], [], card_entries, compare_context)
+            _maybe_notify(send_notification, volume_name, True, msg)
             return (True, msg, [], [], card_entries, compare_context, report_path)
 
         msg = _build_failure_message(
             missing,
             mismatched,
             "未找到 MHL，且目标目录现算哈希比对未通过",
+            mismatch_reasons=reasons,
         )
         report_path = save_verification_report(volume_name, False, msg, missing, mismatched, card_entries, compare_context)
+        _maybe_notify(send_notification, volume_name, False, msg)
         return (False, msg, missing, mismatched, card_entries, compare_context, report_path)
 
     msg = "未在日志目录中找到任何 MHL/清单文件"
     report_path = save_verification_report(volume_name, False, msg, [], [], card_entries, None)
+    _maybe_notify(send_notification, volume_name, False, msg)
     return (False, msg, [], [], card_entries, None, report_path)
 
 
@@ -330,6 +470,7 @@ def run_verify_with_target_root(
     send_notification: bool = True,
     stop_check: Callable[[], bool] | None = None,
     allow_target_fallback: bool = True,
+    stage_callback: Callable[[str], None] | None = None,
 ) -> tuple[bool, str, list[str], list[str], dict[str, tuple[int, str | None]], CompareContext | None, str | None]:
     """
     按「目标路径/卷名」找同名文件夹内的 MHL；若没有清单则回退到目标目录现算哈希比对。
@@ -346,6 +487,7 @@ def run_verify_with_target_root(
         stop_check=stop_check,
         fallback_target_dir=target_dir,
         allow_target_fallback=allow_target_fallback,
+        stage_callback=stage_callback,
     )
 
 
@@ -368,25 +510,108 @@ def unmount_volume(volume_path: str) -> PostActionResult:
     return PostActionResult(True, False, detail)
 
 
-# 监控 /Volumes 时忽略的卷名（系统盘等）
-VOLUMES_IGNORE = frozenset({"Macintosh HD", "com.apple.TimeMachine.localsnapshots", "VM"})
+# 监控 /Volumes 时忽略的卷名（系统盘、APFS 系统卷等）
+VOLUMES_IGNORE = frozenset({
+    "Macintosh HD",
+    "Macintosh HD - Data",
+    "Recovery",
+    "Preboot",
+    "Update",
+    "VM",
+    "com.apple.TimeMachine.localsnapshots",
+})
 
 
-def list_volumes() -> list[str]:
-    """返回当前 /Volumes 下可用的卷路径（排除忽略项）。"""
-    volumes_dir = "/Volumes"
+def _volume_root_under(path: str, volumes_dir: str) -> str | None:
+    """若 path 位于 volumes_dir/<vol>/... 下，返回对应的卷根路径。"""
+    base = os.path.abspath(os.path.normpath(volumes_dir))
+    prefix = base.rstrip(os.sep) + os.sep
+    for candidate in (
+        os.path.abspath(os.path.expanduser(path)),
+        os.path.realpath(os.path.expanduser(path)),
+    ):
+        norm = os.path.normpath(candidate)
+        if norm.startswith(prefix):
+            rest = norm[len(prefix):]
+            vol_name = rest.split(os.sep, 1)[0]
+            if vol_name:
+                return os.path.join(base, vol_name)
+    return None
+
+
+def list_volumes(
+    exclude_paths: Iterable[str] | None = None,
+    volumes_dir: str = "/Volumes",
+) -> list[str]:
+    """
+    返回当前 /Volumes 下可用的卷路径，自动排除：
+    - 隐藏卷与 macOS 系统卷（Macintosh HD、Recovery、Preboot、Update、VM、TimeMachine 等）
+    - 包含 exclude_paths 中任意路径的目标盘卷（防止 Xsan/NAS 重连被误判为新卡）
+    """
     if not os.path.isdir(volumes_dir):
         return []
-    result = []
-    for name in os.listdir(volumes_dir):
-        if name.startswith("."):
-            continue
-        if name in VOLUMES_IGNORE:
+
+    excluded_roots: set[str] = set()
+    excluded_devs: set[int] = set()
+    if exclude_paths:
+        for ep in exclude_paths:
+            if not ep:
+                continue
+            vroot = _volume_root_under(ep, volumes_dir)
+            if vroot:
+                excluded_roots.add(os.path.normpath(vroot))
+                excluded_roots.add(os.path.realpath(vroot))
+            try:
+                expanded = os.path.expanduser(ep)
+                if os.path.exists(expanded):
+                    excluded_devs.add(os.stat(expanded).st_dev)
+            except OSError:
+                pass
+
+    volumes_dir_dev: int | None = None
+    try:
+        volumes_dir_dev = os.stat(volumes_dir).st_dev
+    except OSError:
+        volumes_dir_dev = None
+
+    result: list[str] = []
+    try:
+        entries = os.listdir(volumes_dir)
+    except OSError:
+        return []
+    for name in entries:
+        if name.startswith(".") or name in VOLUMES_IGNORE or name.startswith("com.apple.TimeMachine"):
             continue
         path = os.path.join(volumes_dir, name)
-        if os.path.isdir(path) and not os.path.islink(path):
-            result.append(path)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        norm_path = os.path.normpath(path)
+        if norm_path in excluded_roots or os.path.realpath(path) in excluded_roots:
+            continue
+        if excluded_devs:
+            try:
+                path_dev = os.stat(path).st_dev
+                if volumes_dir_dev is None or path_dev != volumes_dir_dev:
+                    if path_dev in excluded_devs:
+                        continue
+            except OSError:
+                continue
+        result.append(path)
     return result
+
+
+def _sleep_interruptible(seconds: float, stop_flag: Callable[[], bool] | None) -> bool:
+    """可中断等待；若在等待期间触发 stop_flag 返回 True，否则返回 False。"""
+    if seconds <= 0:
+        return bool(stop_flag and stop_flag())
+    deadline = time.monotonic() + seconds
+    while True:
+        if stop_flag and stop_flag():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.2, remaining))
 
 
 def watch_and_verify_on_new_card(
@@ -411,33 +636,47 @@ def watch_and_verify_on_new_card(
         None,
     ] | None = None,
     progress: Callable[[str, int, int], None] | None = None,
+    allow_target_fallback: bool = True,
+    mount_settle_seconds: float = 1.2,
+    stage_callback: Callable[[str], None] | None = None,
 ) -> None:
     """
     后台轮询 /Volumes，检测到新插入的卡时自动校验。
-    stop_flag: 返回 True 时停止监控。
-    on_verify: 每次校验结束后调用。
-    progress: 校验过程中回调 (path, current_index, total)，用于显示进度。
+    - 自动排除包含 target_root_path 的目标盘卷及系统卷；
+    - 新卷挂载后等待短暂防抖时间，避免文件系统尚未就绪；
+    - 将 stop_flag 透传到校验流程，支持随时中止。
     """
-    seen: set[str] = set()
-    for p in list_volumes():
-        seen.add(p)
+    exclude = [target_root_path] if target_root_path else None
+    seen: set[str] = set(list_volumes(exclude_paths=exclude))
     while True:
-        if stop_flag and stop_flag():
+        if _sleep_interruptible(poll_interval, stop_flag):
             break
-        time.sleep(poll_interval)
-        current = set(list_volumes())
-        new_volumes = current - seen
+        current = set(list_volumes(exclude_paths=exclude))
+        new_volumes = sorted(current - seen)
         seen = current
         for vol in new_volumes:
+            if stop_flag and stop_flag():
+                return
+            if _sleep_interruptible(mount_settle_seconds, stop_flag):
+                return
+            if not os.path.isdir(vol):
+                continue
             ok, detail, missing, mismatched, card_entries, compare_context, report_path = run_verify_with_target_root(
                 vol,
                 target_root_path,
                 media_only=media_only,
                 progress=progress,
                 send_notification=send_notification,
+                stop_check=stop_flag,
+                allow_target_fallback=allow_target_fallback,
+                stage_callback=stage_callback,
             )
+            if stop_flag and stop_flag():
+                return
             post_action: PostActionResult | None = None
             if ok and auto_unmount_on_success:
+                if stage_callback:
+                    stage_callback("正在安全卸载")
                 post_action = unmount_volume(vol)
             if on_verify:
                 on_verify(vol, ok, detail, missing, mismatched, card_entries, compare_context, report_path, post_action)
@@ -535,9 +774,17 @@ def main() -> None:
     else:
         log_dir = os.path.expanduser("~/Library/Application Support/Hedge/Transfer Logs")
 
+    current_stage = ["扫描卡内文件"]
+
+    def on_stage(stage: str) -> None:
+        if stage != current_stage[0]:
+            print()
+            current_stage[0] = stage
+            print(f"[{stage}]", flush=True)
+
     def prog(path: str, bytes_done: int, bytes_total: int) -> None:
         pct = int(100 * bytes_done / bytes_total) if bytes_total > 0 else 0
-        print(f"\r校验进度: {pct}% - {os.path.basename(path)[:50]}", end="", flush=True)
+        print(f"\r{current_stage[0]}: {pct}% - {os.path.basename(path)[:50]}", end="", flush=True)
 
     fallback_target_dir = None
     if args.target and not args.log_dir:
@@ -551,6 +798,7 @@ def main() -> None:
         progress=prog,
         send_notification=not args.no_notify,
         fallback_target_dir=fallback_target_dir,
+        stage_callback=on_stage,
     )
     print()
     if report_path:

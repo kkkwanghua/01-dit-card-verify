@@ -13,13 +13,25 @@ from typing import Iterator
 
 @dataclass
 class FileEntry:
-    """单条文件记录：相对路径、大小、XXH64BE。"""
+    """单条文件记录：相对路径、大小、XXH64BE（及可选的小端 XXH64LE）。"""
     rel_path: str
     size: int
     xxh64be: str | None
+    xxh64le: str | None = None
 
     def norm_path(self) -> str:
         return rel_path_norm(self.rel_path)
+
+
+@dataclass
+class ManifestMatchResult:
+    """MHL 清单比对结果，含最佳匹配清单及逐文件未通过原因。"""
+    matched_log: str | None
+    best_log: str | None
+    best_manifest: dict[str, FileEntry] | None
+    missing: list[str]
+    mismatched: list[str]
+    mismatch_reasons: dict[str, str]
 
 
 def rel_path_norm(p: str) -> str:
@@ -39,17 +51,41 @@ def should_skip_relpath(rel: str) -> bool:
     return any(should_skip_hidden_name(part) for part in norm.split("/"))
 
 
-def _find_xxhash64be_el(hash_el: ET.Element, ns: dict[str, str] | None) -> ET.Element | None:
-    """优先返回 xxhash64be 子节点（与 Hedge 一致），无则返回 xxhash64。"""
-    cand_be: ET.Element | None = None
-    cand_le: ET.Element | None = None
+def _local_tag(tag: object) -> str:
+    """去掉 XML 命名空间前缀并转为小写本地标签名。"""
+    s = str(tag)
+    if "}" in s:
+        s = s.rsplit("}", 1)[1]
+    return s.lower()
+
+
+def _normalize_hex64(val: str | None) -> str | None:
+    if not val:
+        return None
+    s = val.strip().lower()
+    if len(s) != 16 or not all(c in "0123456789abcdef" for c in s):
+        return None
+    return s
+
+
+def _extract_mhl_hashes(hash_el: ET.Element) -> tuple[str | None, str | None]:
+    """
+    提取 MHL <hash> 中的大端与小端 XXH64：
+    - <xxhash64be>（MHL 1.x 大端）与 <xxh64>（ASC MHL 2.0 规范大端）归为 xxh64be；
+    - <xxhash64>（MHL 1.x 小端）单独归为 xxh64le，绝不混作 xxh64be 比对。
+    """
+    cand_be: str | None = None
+    cand_asc_be: str | None = None
+    cand_le: str | None = None
     for c in hash_el:
-        t = c.tag if hasattr(c.tag, "lower") else str(c.tag)
-        if t.endswith("xxhash64be") or t == "xxhash64be":
-            cand_be = c
-        elif t.endswith("xxhash64") or t == "xxhash64":
-            cand_le = c
-    return cand_be if cand_be is not None else cand_le
+        t = _local_tag(c.tag)
+        if t == "xxhash64be":
+            cand_be = _normalize_hex64(c.text)
+        elif t == "xxh64":
+            cand_asc_be = _normalize_hex64(c.text)
+        elif t == "xxhash64":
+            cand_le = _normalize_hex64(c.text)
+    return (cand_be if cand_be is not None else cand_asc_be, cand_le)
 
 
 def _mhl_root_path_prefix(root: ET.Element) -> str:
@@ -75,21 +111,24 @@ def _mhl_root_path_prefix(root: ET.Element) -> str:
 
 
 def _parse_mhl_file(path: str) -> Iterator[FileEntry]:
-    """解析单个 MHL 文件，产出 FileEntry。支持 <hedge><rootPath> 以与卡上路径对齐。"""
+    """解析单个 MHL 文件（兼容 MHL 1.x、无命名空间及 ASC MHL 2.0），产出 FileEntry。"""
     try:
         tree = ET.parse(path)
         root = tree.getroot()
     except (ET.ParseError, OSError):
         return
     prefix = _mhl_root_path_prefix(root)
-    # 命名空间可能为 hashlist 或空
-    ns = {"mhl": "urn:mediahashlist:1.1"}
-    for hash_el in root.findall(".//mhl:hash", ns):
-        if hash_el is None:
+    for hash_el in root.iter():
+        if _local_tag(hash_el.tag) != "hash":
             continue
-        file_el = hash_el.find("mhl:file", ns) or hash_el.find("file")
-        size_el = hash_el.find("mhl:size", ns) or hash_el.find("size")
-        xx_el = _find_xxhash64be_el(hash_el, ns)
+        file_el: ET.Element | None = None
+        size_el: ET.Element | None = None
+        for child in hash_el:
+            tag = _local_tag(child.tag)
+            if tag in ("file", "path") and file_el is None:
+                file_el = child
+            elif tag == "size" and size_el is None:
+                size_el = child
         if file_el is None or file_el.text is None:
             continue
         file_text = rel_path_norm(file_el.text.strip())
@@ -99,40 +138,17 @@ def _parse_mhl_file(path: str) -> Iterator[FileEntry]:
         rel = rel_path_norm(rel)
         if should_skip_relpath(rel):
             continue
+        size_raw = (
+            size_el.text
+            if size_el is not None and size_el.text
+            else file_el.attrib.get("size")
+        )
         try:
-            size = int(size_el.text) if size_el is not None and size_el.text else 0
-        except (TypeError, ValueError):
+            size = int(size_raw.strip()) if size_raw else 0
+        except (TypeError, ValueError, AttributeError):
             size = 0
-        xx = None
-        if xx_el is not None and xx_el.text:
-            xx = xx_el.text.strip().lower()
-            if len(xx) != 16 or not all(c in "0123456789abcdef" for c in xx):
-                xx = None
-        yield FileEntry(rel_path=rel, size=size, xxh64be=xx)
-    # 无命名空间
-    for hash_el in root.findall(".//hash"):
-        file_el = hash_el.find("file")
-        size_el = hash_el.find("size")
-        xx_el = _find_xxhash64be_el(hash_el, None)
-        if file_el is None or file_el.text is None:
-            continue
-        file_text = rel_path_norm(file_el.text.strip())
-        if not file_text:
-            continue
-        rel = (prefix + "/" + file_text) if prefix else file_text
-        rel = rel_path_norm(rel)
-        if should_skip_relpath(rel):
-            continue
-        try:
-            size = int(size_el.text) if size_el is not None and size_el.text else 0
-        except (TypeError, ValueError):
-            size = 0
-        xx = None
-        if xx_el is not None and xx_el.text:
-            xx = xx_el.text.strip().lower()
-            if len(xx) != 16 or not all(c in "0123456789abcdef" for c in xx):
-                xx = None
-        yield FileEntry(rel_path=rel, size=size, xxh64be=xx)
+        xx_be, xx_le = _extract_mhl_hashes(hash_el)
+        yield FileEntry(rel_path=rel, size=size, xxh64be=xx_be, xxh64le=xx_le)
 
 
 def load_mhl(path: str) -> dict[str, FileEntry]:
@@ -260,6 +276,100 @@ def load_log_directory(
     return results
 
 
+def _compare_against_manifest(
+    card_entries: dict[str, tuple[int, str | None]],
+    manifest: dict[str, FileEntry],
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """
+    将卡上文件与单个 MHL 清单严格比对：
+    - 读卡失败（xx is None）绝不放行，标注「读卡失败」；
+    - MHL 缺少 XXH64BE（e.xxh64be is None）绝不放行，明确区分是否仅含小端 xxhash64；
+    - 大小或 XXH64BE 不一致均判未通过。
+    """
+    missing: list[str] = []
+    mismatched: list[str] = []
+    reasons: dict[str, str] = {}
+    for rel, (size, xx) in card_entries.items():
+        e = manifest.get(rel)
+        if e is None:
+            missing.append(rel)
+            continue
+        if xx is None:
+            mismatched.append(rel)
+            reasons[rel] = "读卡失败"
+            continue
+        if e.size != size:
+            mismatched.append(rel)
+            reasons[rel] = f"大小不一致 (卡: {size}, MHL: {e.size})"
+            continue
+        if e.xxh64be is None:
+            mismatched.append(rel)
+            if e.xxh64le is not None:
+                reasons[rel] = "MHL 仅含小端 xxhash64，缺少 XXH64BE"
+            else:
+                reasons[rel] = "MHL 缺少 XXH64BE"
+            continue
+        if xx != e.xxh64be:
+            mismatched.append(rel)
+            reasons[rel] = "哈希不一致"
+    return missing, mismatched, reasons
+
+
+def evaluate_manifests(
+    card_entries: dict[str, tuple[int, str | None]],
+    log_manifests: list[tuple[str, dict[str, FileEntry]]],
+) -> ManifestMatchResult:
+    """
+    在已加载的清单中查找完全匹配项；若无完全匹配，则挑选重叠/匹配文件最多的清单作为最佳参考。
+    """
+    if not log_manifests:
+        reasons = {
+            rel: "读卡失败"
+            for rel, (_, xx) in card_entries.items()
+            if xx is None
+        }
+        return ManifestMatchResult(
+            matched_log=None,
+            best_log=None,
+            best_manifest=None,
+            missing=list(card_entries),
+            mismatched=[],
+            mismatch_reasons=reasons,
+        )
+
+    best_score: tuple[int, int, int, int] | None = None
+    best_result: ManifestMatchResult | None = None
+    total = len(card_entries)
+
+    for log_path, manifest in log_manifests:
+        missing, mismatched, reasons = _compare_against_manifest(card_entries, manifest)
+        if not missing and not mismatched:
+            return ManifestMatchResult(
+                matched_log=log_path,
+                best_log=log_path,
+                best_manifest=manifest,
+                missing=[],
+                mismatched=[],
+                mismatch_reasons={},
+            )
+        present = total - len(missing)
+        exact = present - len(mismatched)
+        score = (exact, present, -len(mismatched), -len(missing))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_result = ManifestMatchResult(
+                matched_log=None,
+                best_log=log_path,
+                best_manifest=manifest,
+                missing=missing,
+                mismatched=mismatched,
+                mismatch_reasons=reasons,
+            )
+
+    assert best_result is not None
+    return best_result
+
+
 def find_matching_manifest(
     card_entries: dict[str, tuple[int, str | None]],
     log_manifests: list[tuple[str, dict[str, FileEntry]]],
@@ -267,36 +377,8 @@ def find_matching_manifest(
     """
     在已加载的日志清单中找一个与卡上文件完全匹配的（路径+大小+xxh64be）。
     card_entries: norm_rel_path -> (size, xxh64be)
-    返回 (匹配的 log_path, 缺失文件列表, 哈希不一致文件列表)。
-    若找不到任一完全匹配，返回 (None, [], []) 或 (None, missing, mismatched)。
+    返回 (匹配的 log_path, 缺失文件列表, 未通过文件列表)。
+    若找不到任一完全匹配，返回 (None, missing, mismatched)，其中 missing/mismatched 基于匹配度最高的清单。
     """
-    for log_path, manifest in log_manifests:
-        missing: list[str] = []
-        mismatched: list[str] = []
-        for rel, (size, xx) in card_entries.items():
-            e = manifest.get(rel)
-            if e is None:
-                missing.append(rel)
-                continue
-            if e.size != size:
-                mismatched.append(rel)
-                continue
-            if xx is not None and e.xxh64be is not None and xx != e.xxh64be:
-                mismatched.append(rel)
-        if not missing and not mismatched:
-            return (log_path, [], [])
-    # 用第一个日志做“最佳匹配”报告
-    if not log_manifests:
-        return (None, list(card_entries), [])
-    log_path, manifest = log_manifests[0]
-    missing = []
-    mismatched = []
-    for rel, (size, xx) in card_entries.items():
-        e = manifest.get(rel)
-        if e is None:
-            missing.append(rel)
-        elif e.size != size:
-            mismatched.append(rel)
-        elif xx is not None and e.xxh64be is not None and xx != e.xxh64be:
-            mismatched.append(rel)
-    return (None, missing, mismatched)
+    res = evaluate_manifests(card_entries, log_manifests)
+    return (res.matched_log, res.missing, res.mismatched)
